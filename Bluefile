@@ -1,0 +1,9 @@
+package("bidama-kakehashi", "0.1.0")
+
+packages("bidamas")
+tool("git")
+tool("openssh")
+tool("curl")
+catalog("bidamas/CATALOG.md")
+coverage("gen/test-beside.b")
+

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "bluefile_b3": "b3:f57fb50295b0468b35b19ed23a700bc90f9059a23ce0a7f7e0e0532a6b79af58",
+  "manifest": {
+    "schema": 1,
+    "name": "bidama-kakehashi",
+    "version": "0.1.0",
+    "needs": {},
+    "when": "anytime",
+    "sources": {},
+    "packages": [
+      "bidamas"
+    ],
+    "runs": {},
+    "tools": [
+      "git",
+      "openssh",
+      "curl"
+    ],
+    "checks": {},
+    "apps": {},
+    "catalog": "bidamas/CATALOG.md",
+    "coverage": "gen/test-beside.b"
+  },
+  "sources": {}
+}
