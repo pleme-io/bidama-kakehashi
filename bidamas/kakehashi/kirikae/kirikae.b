@@ -108,18 +108,28 @@ def entry(out, outcome, at_ms, why)
 end
 
 @doc """
-streak_step: count one history entry into a system's run of failures: a failure adds one, a success clears it, another system's entry changes nothing.
+streak_step: count one history entry into a system's run of failures: a failure adds one, a success clears it, an interruption or another system's entry changes nothing.
 
     streak_step({out: a, n: 0, last_ms: nil}, entry(a, "failed", 1000, "x")) #=> {out: a, n: 1, last_ms: 1000}
 """
 def streak_step(acc, e)
-  if e[:out] != acc[:out]
+  if e[:out] != acc[:out] or e[:outcome] == "interrupted"
     acc
   elsif e[:outcome] == "failed"
     assoc(assoc(acc, :n, acc[:n] + 1), :last_ms, e[:at_ms])
   else
     assoc(assoc(acc, :n, 0), :last_ms, nil)
   end
+end
+
+@doc """
+interrupted_status?: the exit status of a rebuild stopped by a signal (hangup, interrupt, kill, terminate) rather than one that failed; an interruption says nothing about the system.
+
+    interrupted_status?(143) #=> true
+    interrupted_status?(1) #=> false
+"""
+def interrupted_status?(status)
+  member?(status, [129, 130, 137, 143])
 end
 
 @doc """
@@ -1713,6 +1723,8 @@ def settle(s, p, status, v, ran)
   else
     outcome = if status == 0
       "activated"
+    elsif interrupted_status?(status)
+      "interrupted"
     else
       "failed"
     end
@@ -2149,7 +2161,10 @@ def answer(args)
     run(rest(args))
   elsif verb == "record"
     if size(args) < 3
-      raise(:usage, "kirikae record <store-path> <activated|failed> [why]")
+      raise(
+        :usage,
+        "kirikae record <store-path> <activated|failed|interrupted> [why]"
+      )
     end
     json_stringify(
       record(
@@ -2370,6 +2385,28 @@ test "a success clears the streak, and a zero base never holds"
   assert decide(b, a, [entry(b, "failed", 1000, "x")], 1001, off)[:action] ==
     :switch
   assert streak([], b)[:n] == 0
+end
+
+test "an interrupted rebuild neither counts as a failure nor clears one"
+  h = [entry(b, "failed", 1000, "x"), entry(b, "interrupted", 2000, "signal")]
+  assert streak(h, b)[:n] == 1
+  assert streak(h, b)[:last_ms] == 1000
+  assert streak([entry(b, "interrupted", 1000, "signal")], b)[:n] == 0
+  assert interrupted_status?(129) == true
+  assert interrupted_status?(130) == true
+  assert interrupted_status?(137) == true
+  assert interrupted_status?(143) == true
+  assert interrupted_status?(1) == false
+  assert interrupted_status?(0) == false
+  dir = path_join(temp_dir("kirikae-interrupt"), "kirikae-interrupt")
+  s = {history: path_join(dir, "history.jsonl")}
+  p = {desired: b}
+  record(s[:history], entry(b, "failed", 1000, "red"))
+  out = settle(s, p, 143, nil, "rebuild")
+  assert exit_status_of(out) == 143
+  assert last(history(s[:history]))[:outcome] == "interrupted"
+  assert streak(history(s[:history]), b)[:n] == 1
+  rm_rf(dir)
 end
 
 test "the history file round-trips and keeps only its tail"
