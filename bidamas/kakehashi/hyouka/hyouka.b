@@ -209,6 +209,15 @@ def eval_raw(inst, extra)
 end
 
 @doc """
+current_system: the nix system of the machine this runs on (`builtins.currentSystem`), or the refusal; what a land or a gate on this machine builds `checks.<system>` for.
+
+    eval_args("--raw", "--expr", %w[builtins.currentSystem --impure]) #=> ["eval", "--raw", "--expr", "builtins.currentSystem", "--impure"]
+"""
+def current_system()
+  eval_raw("--expr", %w[builtins.currentSystem --impure])
+end
+
+@doc """
 eval_args: the arguments of `nix eval` printing `inst` in the format `flag`, then `extra`.
 
     eval_args("--raw", "f#a", ["--impure"]) #=> ["eval", "--raw", "f#a", "--impure"]
@@ -500,4 +509,14 @@ test "eval_with refuses an installable nix cannot read"
     eval_with("--json", "/nonexistent/hyouka#a", [], (t) -> json_parse(t))
   )
   assert not ok?(eval_raw("/nonexistent/hyouka#a", []))
+end
+
+test "the current system is a nix system, or a refusal where nix cannot run"
+  r = current_system
+  if ok?(r)
+    assert includes(value(r), "-")
+    assert trim(value(r)) == value(r)
+  else
+    assert not is_empty(refusal_of(r))
+  end
 end
