@@ -1162,16 +1162,16 @@ test "a missing ssh binary is named, and the state records which ssh ran"
     read_file(path_join(dir, "state.json")),
     "\"ssh\":\"/nonexistent/ssh\""
   ) == true
-  # Control: a real ssh reaches the machine, so its failure is a different one.
+  started = fake_ssh(dir, "ssh", "exit 255")
   r2 = run(
     declared,
     path_join(dir, "live"),
     path_join(dir, "state.json"),
     1,
-    "ssh",
+    started,
     0
   )
-  assert first(r2[:machines])[:detail] != "ssh could not be started: ssh"
+  assert first(r2[:machines])[:detail] != "ssh could not be started: #{started}"
   rm_rf(dir)
 end
 
