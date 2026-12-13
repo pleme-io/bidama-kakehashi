@@ -14,6 +14,8 @@ records the outcome.
 
 use("deeta", %i[get_int get_str])
 
+use("gamen", %i[mark tone verdict_marks])
+
 use(
   "kakehashi/hyouka",
   %i[first_out installable plan_build resolve store_hash store_name store_path?]
@@ -982,13 +984,17 @@ def guard(s)
 end
 
 @doc """
-judged: the guard's surveyed facts with its verdict on them, so the guard's closing line can name both.
+judged: the guard's surveyed facts with its verdict and the revision handed to the gitops loop on them, so the guard's closing line can name both the verdict and the entity it defers to.
 
     get(get(judged({flake: "/nonexistent/kirikae", host: "kirikae-no-such-host"}), :verdict), :action) #=> :refuse
 """
 def judged(s)
   f = survey(s)
-  assoc(f, :verdict, guard_of(f, s))
+  v = guard_of(f, s)
+  h = if s[:handoff] and busy_hold?(v)
+    gitops_handoff(f, s, read_or(heartbeat_path, ""))
+  end
+  assoc(assoc(f, :verdict, v), :handoff, h)
 end
 
 @doc """
@@ -1033,8 +1039,9 @@ def planned(s)
   f = gp[:result]
   g0 = f[:verdict]
   busy = g0 != nil and busy_hold?(g0)
-  rev = if busy and s[:handoff]
-    gitops_handoff(f, s, read_or(heartbeat_path, ""))
+  rev = f[:handoff]
+  if rev != nil
+    say(s, respected(s[:host], rev))
   end
   wd = assoc(
     assoc(
@@ -1156,22 +1163,38 @@ def unplanned()
 end
 
 @doc """
-handoff_note: why kirikae leaves a switch to the gitops loop: it already builds the published rev and activates the machine itself.
+handoff_note: why kirikae leaves a switch to the gitops loop: sentinela already builds the published rev and activates the machine itself.
 
-    handoff_note("b548e3a24f88a08d1c673ad27ac494293ac5cac1", "ryn") #=> "the gitops loop is building b548e3a2 and will activate ryn itself; nothing to do (KIRIKAE_GITOPS__FOLLOW=1 follows it)"
+    handoff_note("b548e3a24f88a08d1c673ad27ac494293ac5cac1", "ryn") #=> "sentinela (the gitops loop) is building b548e3a2 and will activate ryn itself; nothing to do (KIRIKAE_GITOPS__FOLLOW=1 follows it)"
 """
 def handoff_note(rev, host)
-  "the gitops loop is building #{take_chars(rev, 8)} and will activate #{host} itself; nothing to do (KIRIKAE_GITOPS__FOLLOW=1 follows it)"
+  "sentinela (the gitops loop) is building #{take_chars(rev, 8)} and will activate #{host} itself; nothing to do (KIRIKAE_GITOPS__FOLLOW=1 follows it)"
+end
+
+@doc """
+respected: the line that names the entity kirikae defers to when the gitops loop already builds the published rev: sentinela, reconciling that rev, activating the machine itself. Painted through the house roles: the defer mark, the entity in the ident ink.
+
+    styled(respected("ryn", "b548e3a24f88a08d1c673ad27ac494293ac5cac1"), {color: false}) #=> "🤝 sentinela already owns this switch: it is reconciling b548e3a2, the published rev, and activates ryn itself — kirikae stands down"
+"""
+def respected(host, rev)
+  [
+    "#{mark(:defer)} ",
+    assoc(tone("sentinela", :ident), :bold, true),
+    " already owns this switch: it is reconciling ",
+    {text: take_chars(rev, 8), bold: true},
+    ", the published rev, and activates #{host} itself — ",
+    tone("kirikae stands down", :text_dim)
+  ]
 end
 
 @doc """
 switch_skip: why the switch phase does not run, by the action the plan reached.
 
-    switch_skip(:handoff, "ryn") #=> "the gitops loop switches ryn itself"
+    switch_skip(:handoff, "ryn") #=> "sentinela (the gitops loop) switches ryn itself"
 """
 def switch_skip(action, host)
   if action == :handoff
-    "the gitops loop switches #{host} itself"
+    "sentinela (the gitops loop) switches #{host} itself"
   else
     "nothing to switch (#{to_s(action)})"
   end
@@ -1216,9 +1239,9 @@ def fix_for(p, s)
 end
 
 @doc """
-gitops_verdict: what the gitops loop's log says became of a revision it was building: deployed, failed or deferred, or nil while it says nothing final.
+gitops_verdict: what sentinela's log says became of a revision it was building: deployed, failed or deferred, or nil while it says nothing final.
 
-    gitops_verdict(["INFO sentinela: deployed rev=\"b548e3a\" generation=7"], "b548e3a24f88a08d1c673ad27ac494293ac5cac1") #=> [:done, "the gitops loop deployed b548e3a2"]
+    gitops_verdict(["INFO sentinela: deployed rev=\"b548e3a\" generation=7"], "b548e3a24f88a08d1c673ad27ac494293ac5cac1") #=> [:done, "sentinela deployed b548e3a2"]
 """
 def gitops_verdict(log_lines, rev)
   short = take_chars(rev, 7)
@@ -1237,13 +1260,13 @@ def gitops_verdict(log_lines, rev)
     hits
   )
   if deployed
-    [:done, "the gitops loop deployed #{take_chars(rev, 8)}"]
+    [:done, "sentinela deployed #{take_chars(rev, 8)}"]
   elsif not is_empty(failed)
-    [:failed, "the gitops loop failed: #{take_chars(trim(first(failed)), 200)}"]
+    [:failed, "sentinela failed: #{take_chars(trim(first(failed)), 200)}"]
   elsif any?((l) -> includes(l, "deferred"), hits)
     [
       :warn,
-      "the gitops loop deferred #{take_chars(rev, 8)}: origin moved during the build, and it builds the newer rev next"
+      "sentinela deferred #{take_chars(rev, 8)}: origin moved during the build, and it builds the newer rev next"
     ]
   end
 end
@@ -1303,7 +1326,7 @@ def following(s, rev, seen, deadline_ms, started, said_ms)
       s,
       :running,
       :wait,
-      "still building #{take_chars(rev, 8)}; the gitops log is quiet until the build ends",
+      "still building #{take_chars(rev, 8)}; sentinela's log is quiet until the build ends",
       now_ms - started
     )
   end
@@ -1326,17 +1349,17 @@ def following(s, rev, seen, deadline_ms, started, said_ms)
     elsif stale
       [
         :stale,
-        "the gitops loop's heartbeat is #{to_s(floor((now_ms - get_int(hb, "at_unix_ms", 0)) / 60000))}m old, so nothing builds #{take_chars(rev, 8)}; kirikae switches the machine itself"
+        "sentinela's heartbeat is #{to_s(floor((now_ms - get_int(hb, "at_unix_ms", 0)) / 60000))}m old, so nothing builds #{take_chars(rev, 8)}; kirikae switches the machine itself"
       ]
     elsif not still
       [
         :warn,
-        "the gitops loop stopped building #{take_chars(rev, 8)} without a verdict in its log; its heartbeat and receipts say what came of it"
+        "sentinela stopped building #{take_chars(rev, 8)} without a verdict in its log; its heartbeat and receipts say what came of it"
       ]
     else
       [
         :warn,
-        "the ceiling passed while the gitops loop still builds #{take_chars(rev, 8)}; it activates the machine itself when done"
+        "the ceiling passed while sentinela still builds #{take_chars(rev, 8)}; it activates the machine itself when done"
       ]
     end
     {
@@ -1856,7 +1879,7 @@ def lesson(name, d)
     "is the checkout clean and at origin's rev, and is anything else evaluating or rebuilding #{host}? kirikae builds only a published rev, one writer at a time"
   elsif name == :wait
     if d[:follow]
-      "the gitops loop (sentinela) is building #{take_chars(d[:rev], 8)}, the published rev, and activates #{host} itself; kirikae follows its log until it deploys or fails"
+      "sentinela (the gitops loop) is building #{take_chars(d[:rev], 8)}, the published rev, and activates #{host} itself; kirikae follows its log until it deploys or fails"
     else
       "#{d[:writer]} is writing #{host}; two writers race for one profile, so kirikae asks again every #{to_s(d[:poll_s])}s; #{duration_text(d[:wait_s] * 1000)} is a ceiling, and the wait ends the moment the writer exits"
     end
@@ -1899,6 +1922,11 @@ def finding(name, d)
         "#{take_chars(c[:head], 8)} is origin's #{c[:branch]}"
       end
       [:done, "#{at}; no other writer of #{host}"]
+    elsif r[:handoff] != nil
+      [
+        :defer,
+        "sentinela (the gitops loop) is already reconciling #{take_chars(r[:handoff], 8)}, the published rev; kirikae defers to it"
+      ]
     elsif busy_hold?(v)
       [:warn, "held by #{v[:refusal][2]}"]
     elsif v[:action] == :refuse
@@ -1970,11 +1998,11 @@ closing: the end of a narrated run: a coloured circle for the verdict, the outco
 """
 def closing(text, status, ms, fix, log)
   circle = if status == 0
-    "🟢"
+    verdict_marks[:pass]
   elsif status == exit_hold
-    "🟡"
+    verdict_marks[:partial]
   else
-    "🔴"
+    verdict_marks[:fail]
   end
   told = if fix.nil?
     []
@@ -2238,7 +2266,8 @@ def demo_lines(kind)
       [
         opening(s),
         open(:guard),
-        line(:guard, {checkout: nil, verdict: busy}, 380),
+        line(:guard, {checkout: nil, verdict: busy, handoff: rev}, 380),
+        respected(host, rev),
         skip(:wait, handoff_note(rev, host))
       ],
       concat_lists(
@@ -2258,7 +2287,8 @@ def demo_lines(kind)
       [
         opening(s),
         open(:guard),
-        line(:guard, {checkout: nil, verdict: busy}, 380),
+        line(:guard, {checkout: nil, verdict: busy, handoff: rev}, 380),
+        respected(host, rev),
         step(phase_line(:running, :wait, lesson(:wait, fd), nil)),
         step(
           phase_line(
@@ -2818,6 +2848,32 @@ test "a timed plan survives the history file"
   rm_rf(dir)
 end
 
+test "the guard defers to sentinela by name when the loop builds the published rev"
+  rev = "b548e3a24f88a08d1c673ad27ac494293ac5cac1"
+  f = {
+    checkout: nil,
+    verdict: busy_hold(
+      [:busy, "x", "darwin-rebuild build at b548e3a2", rev],
+      0
+    ),
+    handoff: rev
+  }
+  assert finding(:guard, {host: "ryn", result: f}) ==
+    [
+      :defer,
+      "sentinela (the gitops loop) is already reconciling b548e3a2, the published rev; kirikae defers to it"
+    ]
+  assert first(
+    finding(:guard, {host: "ryn", result: assoc(f, :handoff, nil)})
+  ) == :warn
+  assert styled(respected("ryn", rev), {color: false}) ==
+    "🤝 sentinela already owns this switch: it is reconciling b548e3a2, the published rev, and activates ryn itself — kirikae stands down"
+  assert styled(
+    step({state: :defer, at: 1, of: 5, name: "guard"}),
+    {color: false}
+  ) == "🤝 [1/5] guard"
+end
+
 test "each phase closes with the state its finding earns"
   busy = busy_hold([:busy, "x", "nix build"], 0)
   assert finding(
@@ -2928,7 +2984,7 @@ test "following a gitops build tells its new log lines and stops on the deploy"
   r = following(s, rev, 1, now_ms + 60000, now_ms, now_ms)
   assert r[:action] == :handoff
   assert r[:followed] == :done
-  assert r[:why] == "the gitops loop deployed b548e3a2"
+  assert r[:why] == "sentinela deployed b548e3a2"
   rm_rf(dir)
 end
 
