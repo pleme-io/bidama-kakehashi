@@ -1641,7 +1641,7 @@ end
 @doc """
 waiver_refusal: why a waiver is refused: its reason is not a typed `skip-<rule>:` line, or it names no rule of the standard; nil when it is sound.
 
-    kyohi::why(waiver_refusal({rule: "expr/nope", glob: "**", reason: "skip-expr/nope: x"})) #=> "expr/nope is not a rule of the standard"
+    second(waiver_refusal({rule: "expr/nope", glob: "**", reason: "skip-expr/nope: x"})) #=> "expr/nope is not a rule of the standard"
 """
 def waiver_refusal(w)
   prefix = "skip-#{w[:rule]}: "
