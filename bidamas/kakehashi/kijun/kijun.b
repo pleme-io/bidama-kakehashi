@@ -2359,7 +2359,7 @@ def report_json(cfg, result, verdict, timing)
       waived: size(result[:waived]),
       orphans: verdict[:orphans],
       shrunk: verdict[:shrunk],
-      refusals: map((r) -> kyohi::why(r), result[:refusals]),
+      refusals: map((r) -> second(r), result[:refusals]),
       disabled: cfg[:disabled],
       tree_errors: result[:tree_errors]
     }
@@ -2426,7 +2426,7 @@ def report_text(cfg, result, verdict, timing)
     )
   end
   refused = join(
-    map((r) -> unlines(["refused: #{kyohi::why(r)}"]), result[:refusals]),
+    map((r) -> unlines(["refused: #{second(r)}"]), result[:refusals]),
     ""
   )
   off = join(
