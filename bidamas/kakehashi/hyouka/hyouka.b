@@ -218,6 +218,45 @@ def current_system()
 end
 
 @doc """
+named_or: the setting when it names something, else what `ask` answers, asked only then.
+
+    named_or("x86_64-linux", () -> "here") #=> "x86_64-linux"
+    named_or("", () -> "here") #=> "here"
+"""
+def named_or(named, ask)
+  if named.nil? or named == ""
+    ask()
+  else
+    named
+  end
+end
+
+@doc """
+build_system: the system a build is for, from a setting such as BLUE_LAND_SYSTEM: the system `named` names, else current_system, asked of nix only then. The machine that builds is the judge, so its store and cache hold what it built before; a named system judges elsewhere, as x86_64-linux judges on CI's system through a remote store or builder.
+
+    build_system("x86_64-linux") #=> "x86_64-linux"
+    build_system("aarch64-darwin") #=> "aarch64-darwin"
+"""
+def build_system(named)
+  named_or(named, () -> value(current_system))
+end
+
+@doc """
+store_words: the flags that send a build to the store `store` names, such as BLUE_LAND_STORE, so that machine builds and this one only evaluates (`ssh-ng://plo` puts the build on plo's cores); none when it is unset or empty, and the build runs in the local store.
+
+    store_words(nil) #=> []
+    store_words("") #=> []
+    store_words("ssh-ng://plo") #=> ["--store", "ssh-ng://plo", "--eval-store", "auto"]
+"""
+def store_words(store)
+  if store.nil? or store == ""
+    []
+  else
+    ["--store", store, "--eval-store", "auto"]
+  end
+end
+
+@doc """
 eval_args: the arguments of `nix eval` printing `inst` in the format `flag`, then `extra`.
 
     eval_args("--raw", "f#a", ["--impure"]) #=> ["eval", "--raw", "f#a", "--impure"]
@@ -412,6 +451,12 @@ sample_targets: a real dry build's JSON with one target, for tests and examples.
 """
 def sample_targets()
   "[{\"drvPath\":\"/nix/store/79318l15inqy72wqdqp9hixn762vlfza-kirikae-probe.drv\",\"outputs\":{\"out\":\"/nix/store/jrbqf1qkyiiq0v3b66ngc9fbj2cj1737-kirikae-probe\"}}]"
+end
+
+test "a build with no system named asks for one, and a named one asks nothing"
+  assert named_or(nil, () -> "here") == "here"
+  assert named_or("", () -> "here") == "here"
+  assert named_or("there", () -> "here") == "there"
 end
 
 test "store paths are read by their fixed layout and nothing else is one"
