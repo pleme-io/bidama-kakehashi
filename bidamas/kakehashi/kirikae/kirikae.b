@@ -1908,6 +1908,7 @@ end
 finding: what a phase found, as the state its closing line shows and one sentence.
 
     finding(:switch, {ran: "darwin-rebuild", result: 0}) #=> [:done, "darwin-rebuild exited 0"]
+    first(finding(:wait, {result: {action: :handoff, followed: :stale, why: "x"}})) #=> :warn
 """
 def finding(name, d)
   r = d[:result]
@@ -1936,7 +1937,14 @@ def finding(name, d)
     end
   elsif name == :wait
     if r != nil and r[:action] == :handoff
-      [r[:followed] or :done, r[:why]]
+      [
+        if r[:followed] == :stale
+          :warn
+        else
+          r[:followed] or :done
+        end,
+        r[:why]
+      ]
     elsif r != nil and busy_hold?(r)
       [:warn, "still held; kirikae holds (exit 75) and changes nothing"]
     else
