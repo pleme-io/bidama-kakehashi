@@ -32,7 +32,7 @@ use("moji", %i[after_first before_first includes trim])
 
 use(
   "retsu",
-  %i[concat_lists contains find_first first is_empty last size take_n]
+  %i[concat_lists contains find_first first is_empty last rest size take_n]
 )
 
 use("settei")
@@ -741,14 +741,52 @@ end
 
 @doc """
 substituter: A declared substituter: its URL as written (a `?priority=` query
-kept, since nix reads it), its host, and how it is probed: an http one by the
+kept, since nix reads it), its host, how it is probed (an http one by the
 base its `nix-cache-info` is read under, an ssh-ng one as the machine whose
-store must answer the worker handshake; or a refusal naming the line.
+store must answer the worker handshake) and the locality it must meet, read
+from the `key=value` fields after the URL (requirement); or a refusal naming
+the line.
 
-    get(substituter("http://cid:5001?priority=29"), :base) #=> "http://cid:5001"
+    get(substituter("http://cid:5001?priority=29 locality=any"), :base) #=> "http://cid:5001"
+    get(substituter("http://cid:5001"), :ok) #=> false
 """
 def substituter(line)
-  url = trim(line)
+  fs = fields(line)
+  base = substituter_url(first(fs))
+  req = requirement(rest(fs))
+  if base[:ok] == false
+    base
+  elsif req[:ok] == false
+    {line: base[:line], ok: false, why: req[:why]}
+  elsif req[:locality] == :lan and base[:transport] == :ssh
+    {
+      line: base[:line],
+      ok: false,
+      why: "locality=lan is measured over http; an ssh-ng substituter declares locality=any"
+    }
+  else
+    {
+      line: base[:line],
+      ok: true,
+      host: base[:host],
+      base: base[:base],
+      transport: base[:transport],
+      machine: base[:machine],
+      locality: req[:locality],
+      lan: req[:lan],
+      max_rtt_ms: req[:max_rtt_ms],
+      max_fetch_ms: req[:max_fetch_ms]
+    }
+  end
+end
+
+@doc """
+substituter_url: A declared substituter's URL alone: its host and how it is
+probed, or a refusal naming it.
+
+    substituter_url("http://rio:5000")[:transport] #=> :http
+"""
+def substituter_url(url)
   if starts_with?(url, "ssh-ng://")
     m = ssh_substituter_machine(url)
     {line: url, ok: true, host: m[:host], transport: :ssh, machine: m}
@@ -792,7 +830,7 @@ cache_info_argv: The curl command that reads one substituter's
 timeout and a whole-request bound, so "up" means the cache answers as a nix
 cache, not merely that the port is open.
 
-    last(cache_info_argv(substituter("http://rio:5000"), 2, "curl")) #=> "http://rio:5000/nix-cache-info"
+    last(cache_info_argv(substituter("http://rio:5000 locality=any"), 2, "curl")) #=> "http://rio:5000/nix-cache-info"
 """
 def cache_info_argv(s, timeout_s, curl)
   [
@@ -808,21 +846,23 @@ end
 
 @doc """
 probe_substituter: [up?, detail] for one substituter: an ssh-ng one by the
-builder probe over `ssh`, an http one by its `nix-cache-info` over `curl`. A
-program that cannot start is a down substituter with the reason, never an
-uncaught error for the run.
+builder probe over `ssh`, a `locality=lan` http one by probe_lan under
+`link` (default_link when unset), any other http one by its `nix-cache-info`
+over `curl`. A program that cannot start is a down substituter with the
+reason, never an uncaught error for the run.
 
     probe_substituter(cache_target, 1, "", "ssh") #=> [false, "curl could not be started: "]
 """
-def probe_substituter(s, timeout_s, curl, ssh)
+def probe_substituter(s, timeout_s, curl, ssh, link?)
   if s[:transport] == :ssh
     probe(s[:machine], timeout_s, ssh)
+  elsif s[:locality] == :lan
+    probe_lan(s, timeout_s, curl, link or default_link)
   else
     probe_cache_info(s, timeout_s, curl)
   end
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 probe_cache_info: [up?, detail] for an http substituter: up only when its
 `nix-cache-info` answers as a nix cache.
@@ -837,6 +877,642 @@ def probe_cache_info(s, timeout_s, curl)
     [true, trim(first(split(stdout_of(cap), line_break)))]
   else
     [false, last_nonempty_line(stderr_of(cap))]
+  end
+end
+
+# ── locality ─────────────────────────────────────────────────────────
+# A substituter that answers but slowly costs every narinfo lookup its round
+# trip, so up is not enough. A `locality=lan` substituter is live only when
+# the address curl reached is routed through an interface that is not a
+# tunnel, sits inside a declared LAN prefix, and answers inside the declared
+# round-trip and narinfo bounds. `locality=any` is the up/down check alone.
+
+@doc """
+requirement: The locality a substituter line declares after its URL, as
+`key=value` fields: `locality` (lan, the default, or any), `lan` (IPv4
+prefixes, comma separated), `max_rtt_ms` and `max_fetch_ms` (whole
+milliseconds; unset takes the run's bound). A lan locality with no prefix,
+an unknown key or a bad value is a refusal naming it.
+
+    requirement(["locality=any"])[:locality] #=> :any
+    requirement(["lan=192.168.1.0/24"])[:lan] #=> ["192.168.1.0/24"]
+    requirement([])[:ok] #=> false
+    requirement(["locality=near"])[:why] #=> "locality is lan or any, not near"
+"""
+def requirement(kvs)
+  r = requirement_fields(
+    kvs,
+    {ok: true, locality: :lan, lan: [], max_rtt_ms: nil, max_fetch_ms: nil}
+  )
+  if r[:ok] and r[:locality] == :lan and is_empty(r[:lan])
+    {
+      ok: false,
+      why: "locality=lan needs lan=<prefix>: no LAN prefix is declared"
+    }
+  else
+    r
+  end
+end
+
+@doc """
+requirement_fields: `acc` with each `key=value` field read into it, in order, stopping at the first refusal.
+
+    requirement_fields(["max_rtt_ms=3"], {ok: true})[:max_rtt_ms] #=> 3
+"""
+def requirement_fields(kvs, acc)
+  if is_empty(kvs) or acc[:ok] == false
+    acc
+  else
+    requirement_fields(rest(kvs), requirement_field(first(kvs), acc))
+  end
+end
+
+@doc """
+requirement_field: `acc` with one `key=value` field read into it, or a refusal naming the field.
+
+    requirement_field("max_fetch_ms=-1", {ok: true})[:ok] #=> false
+"""
+def requirement_field(kv, acc)
+  key = before_first_or_all(kv, "=")
+  value = if includes(kv, "=")
+    after_first(kv, "=")
+  else
+    ""
+  end
+  if key == "locality"
+    if value == "lan"
+      assoc(acc, :locality, :lan)
+    elsif value == "any"
+      assoc(acc, :locality, :any)
+    else
+      {ok: false, why: "locality is lan or any, not #{value}"}
+    end
+  elsif key == "lan"
+    prefixes = filter((p) -> is_empty(p) == false, split(value, ","))
+    bad = find_first((p) -> parse_prefix(p).nil?, prefixes)
+    if is_empty(prefixes)
+      {ok: false, why: "lan= names no prefix"}
+    elsif bad != nil
+      {ok: false, why: "not an IPv4 prefix: #{bad}"}
+    else
+      assoc(acc, :lan, prefixes)
+    end
+  elsif key == "max_rtt_ms" or key == "max_fetch_ms"
+    n = to_int(value)
+    if n.nil? or n < 0
+      {ok: false, why: "#{key} is a whole number of milliseconds, not #{value}"}
+    elsif key == "max_rtt_ms"
+      assoc(acc, :max_rtt_ms, n)
+    else
+      assoc(acc, :max_fetch_ms, n)
+    end
+  else
+    {ok: false, why: "unknown field #{kv}"}
+  end
+end
+
+@doc """
+ipv4: An IPv4 address as one integer, or nil for anything else.
+
+    ipv4("192.168.1.3") #=> 3232235779
+    ipv4("100.91.10") #=> nil
+    ipv4("fe80::1") #=> nil
+"""
+def ipv4(text)
+  ps = split(text, ".")
+  ns = map(to_int, ps)
+  if size(ps) != 4 or any?((n) -> n.nil? or n < 0 or n > 255, ns)
+    nil
+  else
+    ((ns[0] * 256 + ns[1]) * 256 + ns[2]) * 256 + ns[3]
+  end
+end
+
+@doc """
+parse_prefix: An IPv4 prefix `a.b.c.d/n` as {net:, bits:}, or nil.
+
+    parse_prefix("192.168.1.0/24") #=> {net: 3232235776, bits: 24}
+    parse_prefix("192.168.1.0/33") #=> nil
+    parse_prefix("192.168.1.0") #=> nil
+"""
+def parse_prefix(text)
+  net = ipv4(before_first_or_all(text, "/"))
+  bits = if includes(text, "/")
+    to_int(after_first(text, "/"))
+  end
+  if net.nil? or bits.nil? or bits < 0 or bits > 32
+    nil
+  else
+    {net:, bits:}
+  end
+end
+
+@doc """
+pow2: 2 to the power k, for k from 0.
+
+    pow2(8) #=> 256
+"""
+def pow2(k)
+  if k <= 0
+    1
+  else
+    2 * pow2(k - 1)
+  end
+end
+
+@doc """
+on_lan?: Whether an address falls inside any of the declared prefixes.
+
+    on_lan?("192.168.1.3", ["10.0.0.0/8", "192.168.1.0/24"]) #=> true
+    on_lan?("10.8.0.7", ["192.168.1.0/24"]) #=> false
+    on_lan?("", ["192.168.1.0/24"]) #=> false
+"""
+def on_lan?(address, prefixes)
+  ip = ipv4(address)
+  ip != nil and
+    any?(
+      fn(text)
+        p = parse_prefix(text)
+        span = pow2(32 - p[:bits])
+        floor(ip / span) == floor(p[:net] / span)
+      end,
+      prefixes
+    )
+end
+
+@doc """
+route_argv: The command that names the interface an address is routed
+through: iproute2's `ip route get` when `route` is `ip`, else the BSD
+`route -n get` macOS ships.
+
+    route_argv("/sbin/route", "192.168.1.3") #=> ["/sbin/route", "-n", "get", "192.168.1.3"]
+    route_argv("/bin/ip", "192.168.1.3") #=> ["/bin/ip", "route", "get", "192.168.1.3"]
+"""
+def route_argv(route, address)
+  if path_basename(route) == "ip"
+    [route, "route", "get", address]
+  else
+    [route, "-n", "get", address]
+  end
+end
+
+@doc """
+route_interface: The interface a route lookup names: macOS's `interface:`
+line, or the word after `dev` in iproute2's answer; nil when neither is there.
+
+    route_interface(unlines(["   route to: 192.168.1.3", "  interface: en0"])) #=> "en0"
+    route_interface("192.168.1.3 dev wlan0 src 192.168.1.9 uid 0") #=> "wlan0"
+    route_interface("route: writing to routing socket: not in table") #=> nil
+"""
+def route_interface(text)
+  ls = map(trim, split(text, line_break))
+  hit = find_first((l) -> starts_with?(l, "interface:"), ls)
+  if hit != nil
+    trim(after_first(hit, ":"))
+  else
+    after_dev(fields(join(ls, " ")))
+  end
+end
+
+@doc """
+after_dev: The word after the first `dev`, or nil.
+
+    after_dev(["a", "dev", "eth0"]) #=> "eth0"
+"""
+def after_dev(toks)
+  if size(toks) < 2
+    nil
+  elsif first(toks) == "dev"
+    toks[1]
+  else
+    after_dev(rest(toks))
+  end
+end
+
+@doc """
+interface_of: The interface this machine routes `address` through, read by
+running `route`; nil when it cannot run or names none.
+
+    interface_of("/nonexistent/route", "192.168.1.3") #=> nil
+"""
+def interface_of(route, address)
+  cap = exec_capture(*route_argv(route, address)) rescue nil
+  if cap.nil?
+    nil
+  else
+    route_interface(stdout_of(cap))
+  end
+end
+
+@doc """
+tunnel?: Whether an interface is a tunnel by its name: one that starts with
+any of the declared tunnel prefixes (utun, tailscale, ppp, wg …).
+
+    tunnel?("utun5", ["utun", "tailscale"]) #=> true
+    tunnel?("en0", ["utun", "tailscale"]) #=> false
+"""
+def tunnel?(iface, tunnels)
+  any?((p) -> starts_with?(iface, p), tunnels)
+end
+
+@doc """
+metered_argv: The curl command that fetches `url` and appends, on a last
+line, its HTTP code, the address it reached and its name-lookup, connect and
+total times in seconds.
+
+    last(metered_argv("http://plo:5000/nix-cache-info", 2, "curl")) #=> "http://plo:5000/nix-cache-info"
+"""
+def metered_argv(url, timeout_s, curl)
+  [
+    curl,
+    "-sS",
+    "--connect-timeout",
+    to_s(timeout_s),
+    "--max-time",
+    to_s(timeout_s * 2),
+    "-w",
+    join_lines(
+      [
+        "",
+        "%{http_code} %{remote_ip} %{time_namelookup} %{time_connect} %{time_total}"
+      ]
+    ),
+    url
+  ]
+end
+
+@doc """
+read_metered: One metered fetch from its output: {code:, ip:, rtt_ms:,
+fetch_ms:, body:}. The round trip is the TCP connect less the name lookup;
+the fetch is the whole request less the name lookup. nil when the last line
+does not carry all five numbers (curl never reached an address).
+
+    read_metered(unlines(["StoreDir: /nix/store", "200 192.168.1.3 0.002 0.005 0.009"]))[:rtt_ms] #=> 3.0
+    read_metered("000  0.000 0.000 1.001") #=> nil
+"""
+def read_metered(out)
+  ls = split(trim(out), line_break)
+  ms = fields(last(ls))
+  if size(ms) < 5
+    nil
+  else
+    lookup = number_or_nil(ms[2])
+    connect = number_or_nil(ms[3])
+    total = number_or_nil(ms[4])
+    if lookup.nil? or connect.nil? or total.nil?
+      nil
+    else
+      {
+        code: ms[0],
+        ip: ms[1],
+        rtt_ms: tenth((connect - lookup) * 1000),
+        fetch_ms: tenth((total - lookup) * 1000),
+        body: join(take_n(ls, size(ls) - 1), line_break)
+      }
+    end
+  end
+end
+
+@doc """
+tenth: A number of milliseconds to one decimal place.
+
+    tenth(2.9999) #=> 3.0
+"""
+def tenth(x)
+  round(x * 10) / 10.0
+end
+
+@doc """
+metered: One metered fetch of `url`: read_metered of curl's output, with
+`err` the last line curl wrote to stderr; nil when curl cannot start.
+
+    metered("http://plo:5000/nix-cache-info", 1, "/nonexistent/curl") #=> nil
+"""
+def metered(url, timeout_s, curl)
+  cap = exec_capture(*metered_argv(url, timeout_s, curl)) rescue nil
+  if cap.nil?
+    nil
+  else
+    m = read_metered(stdout_of(cap))
+    err = last_nonempty_line(stderr_of(cap))
+    if m.nil?
+      {code: "000", ip: "", rtt_ms: 0, fetch_ms: 0, body: "", err:}
+    else
+      assoc(m, :err, err)
+    end
+  end
+end
+
+@doc """
+answered: The reason a metered fetch failed: curl's own error when it
+wrote one, else the HTTP code.
+
+    answered({code: "403", err: ""}) #=> "HTTP 403"
+"""
+def answered(m)
+  if is_empty(m[:err])
+    "HTTP #{m[:code]}"
+  else
+    m[:err]
+  end
+end
+
+@doc """
+probe_lan: [up?, detail] for a `locality=lan` http substituter. Its
+`nix-cache-info` must answer as a nix cache; the address curl reached must be
+routed through a non-tunnel interface and sit inside one of its LAN
+prefixes; the round trip (the lower of two TCP connects) must be at most
+max_rtt_ms and one narinfo request (a hit or a miss) at most max_fetch_ms.
+The detail names the interface, the address and both times, or the one
+reason it is out.
+
+    probe_lan(lan_target, 1, "/nonexistent/curl", default_link) #=> [false, "curl could not be started: /nonexistent/curl"]
+"""
+def probe_lan(s, timeout_s, curl, link)
+  info = metered("#{s[:base]}/nix-cache-info", timeout_s, curl)
+  if info.nil?
+    [false, "curl could not be started: #{curl}"]
+  elsif info[:code] != "200" or includes(info[:body], "StoreDir:") == false
+    [false, answered(info)]
+  else
+    iface = interface_of(link[:route], info[:ip])
+    out = route_verdict(s, info[:ip], iface, link)
+    if out != nil
+      out
+    else
+      timing_verdict(
+        s,
+        info,
+        metered("#{s[:base]}/#{link[:narinfo]}.narinfo", timeout_s, curl),
+        iface,
+        link
+      )
+    end
+  end
+end
+
+@doc """
+route_verdict: Why an address is not on the LAN, or nil when it is: no
+route read, a tunnel interface, or an address outside every LAN prefix.
+
+    route_verdict(lan_target, "10.8.0.7", "utun5", default_link) #=> [false, "tunnel: 10.8.0.7 via utun5"]
+    route_verdict(lan_target, "10.1.2.3", "en0", default_link) #=> [false, "off LAN: 10.1.2.3 via en0 is in none of 192.168.1.0/24"]
+    route_verdict(lan_target, "192.168.1.3", "en0", default_link) #=> nil
+"""
+def route_verdict(s, ip, iface, link)
+  if iface.nil?
+    [false, "no route read for #{ip}"]
+  elsif tunnel?(iface, link[:tunnels])
+    [false, "tunnel: #{ip} via #{iface}"]
+  elsif on_lan?(ip, s[:lan]) == false
+    [false, "off LAN: #{ip} via #{iface} is in none of #{join(s[:lan], ",")}"]
+  end
+end
+
+@doc """
+timing_verdict: The verdict for a substituter on the LAN: the narinfo
+request must answer (a hit or a miss), the round trip (the lower of the two
+TCP connects) must be at most its max_rtt_ms and the narinfo request at most
+its max_fetch_ms; the entry's own bound wins over the run's.
+
+    timing_verdict(lan_target, {rtt_ms: 9.0}, {code: "404", rtt_ms: 8.0, fetch_ms: 12.0}, "en0", default_link) #=> [false, "slow: rtt 8.0 ms > 5 ms via en0"]
+    timing_verdict(lan_target, {rtt_ms: 3.0}, {code: "404", rtt_ms: 2.5, fetch_ms: 6.1}, "en0", default_link) #=> [true, "lan: via en0, rtt 2.5 ms, narinfo 6.1 ms"]
+"""
+def timing_verdict(s, info, nar, iface, link)
+  max_rtt = s[:max_rtt_ms] or link[:max_rtt_ms]
+  max_fetch = s[:max_fetch_ms] or link[:max_fetch_ms]
+  if nar.nil?
+    [false, "narinfo did not answer: curl could not be started"]
+  elsif nar[:code] != "200" and nar[:code] != "404"
+    [false, "narinfo did not answer: #{answered(nar)}"]
+  else
+    rtt = if info[:rtt_ms] < nar[:rtt_ms]
+      info[:rtt_ms]
+    else
+      nar[:rtt_ms]
+    end
+    if rtt > max_rtt
+      [false, "slow: rtt #{to_s(rtt)} ms > #{to_s(max_rtt)} ms via #{iface}"]
+    elsif nar[:fetch_ms] > max_fetch
+      [
+        false,
+        "slow: narinfo #{to_s(nar[:fetch_ms])} ms > #{to_s(max_fetch)} ms via #{iface}"
+      ]
+    else
+      [
+        true,
+        "lan: via #{iface}, rtt #{to_s(rtt)} ms, narinfo #{to_s(nar[:fetch_ms])} ms"
+      ]
+    end
+  end
+end
+
+@doc """
+link_of: The locality and reload settings of a run, from tehai's settled
+config: the route and ps programs, the tunnel prefixes, the default bounds,
+the narinfo the throughput probe asks for, and the command that makes the nix
+daemon read nix.conf again (nil: never).
+
+    link_of(settei::defaults_of(config_model))[:max_rtt_ms] #=> 5
+"""
+def link_of(c)
+  reload = if is_empty(c["reload"])
+    nil
+  else
+    fields(c["reload"])
+  end
+  {
+    route: c["route"],
+    ps: c["ps"],
+    daemon: c["daemon"],
+    tunnels: filter(
+      (t) -> is_empty(t) == false,
+      split(c["tunnel_interfaces"], ",")
+    ),
+    max_rtt_ms: c["max_rtt_ms"],
+    max_fetch_ms: c["max_fetch_ms"],
+    narinfo: c["probe_narinfo"],
+    reload:
+  }
+end
+
+@doc """
+default_link: link_of tehai's defaults.
+
+    default_link[:reload] #=> nil
+"""
+def default_link()
+  link_of(settei::defaults_of(config_model))
+end
+
+# ── the daemon reads nix.conf at start only ─────────────────────────
+# nix-daemon reads nix.conf, and the fragment it includes, when it starts; a
+# client does not forward the settings it read from a file (measured
+# 2026-12-22 on ryn, nix 2.31.5: the fragment through NIX_CONF_DIR changed
+# nothing, the same line through NIX_CONFIG did). So a changed live set
+# reaches substitution only through a daemon restart, and tehai makes one
+# only while the daemon serves no client.
+
+@doc """
+etime_ms: ps's elapsed time `[[dd-]hh:]mm:ss` in milliseconds, or nil.
+
+    etime_ms("01-01:19:39") #=> 91179000
+    etime_ms("11:45") #=> 705000
+    etime_ms("x") #=> nil
+"""
+def etime_ms(text)
+  days = if includes(text, "-")
+    to_int(before_first(text, "-"))
+  else
+    0
+  end
+  clock = map(to_int, split(before_first_or_all_rev(text), ":"))
+  if days.nil? or
+      any?((n) -> n.nil?, clock) or
+      size(clock) < 2 or
+      size(clock) > 3
+    nil
+  else
+    (days * 86400 + clock_s(clock, 0)) * 1000
+  end
+end
+
+@doc """
+clock_s: Seconds in a `hh:mm:ss` or `mm:ss` clock, read left to right.
+
+    clock_s([1, 19, 39], 0) #=> 4779
+"""
+def clock_s(xs, acc)
+  if is_empty(xs)
+    acc
+  else
+    clock_s(rest(xs), acc * 60 + first(xs))
+  end
+end
+
+@doc """
+before_first_or_all_rev: The clock part of an etime, after any `dd-`.
+
+    before_first_or_all_rev("01-01:19:39") #=> "01:19:39"
+"""
+def before_first_or_all_rev(text)
+  if includes(text, "-")
+    after_first(text, "-")
+  else
+    text
+  end
+end
+
+@doc """
+daemon_of: The daemon named `name` in `ps -axo pid=,ppid=,etime=,comm=`
+output: {age_ms:, workers:}, its age and how many of its forked workers (a
+client each) run now; nil when no process has that name.
+
+    daemon_of(unlines(["39880 1 27-08:36:17 /nix/store/x/bin/nix-daemon", "7055 39880 01:17:31 /nix/store/x/bin/nix-daemon", "9 1 00:01 /bin/zsh"]), "nix-daemon")[:workers] #=> 1
+"""
+def daemon_of(text, name)
+  procs = filter(
+    (p) -> p != nil,
+    map(
+      fn(l)
+        fs = fields(l)
+        if size(fs) < 4 or path_basename(last(fs)) != name
+          nil
+        else
+          {pid: fs[0], ppid: fs[1], age_ms: etime_ms(fs[2])}
+        end
+      end,
+      split(text, line_break)
+    )
+  )
+  pids = map((p) -> p[:pid], procs)
+  parent = find_first((p) -> contains(pids, p[:ppid]) == false, procs)
+  if parent.nil? or parent[:age_ms].nil?
+    nil
+  else
+    {
+      age_ms: parent[:age_ms],
+      workers: size(filter((p) -> p[:ppid] == parent[:pid], procs))
+    }
+  end
+end
+
+@doc """
+reload_action: What a run does about the daemon: `:current` when it started
+after the live file last changed (with 2 s for ps's whole seconds),
+`:reload` when it is older and serves no client, `:pending` when it is older
+and busy, so a build is never cut.
+
+    reload_action(1000, 5000, 3) #=> :current
+    reload_action(9000, 5000, 0) #=> :reload
+    reload_action(9000, 5000, 2) #=> :pending
+"""
+def reload_action(live_mtime_ms, started_ms, workers)
+  if live_mtime_ms <= started_ms + 2000
+    :current
+  elsif workers == 0
+    :reload
+  else
+    :pending
+  end
+end
+
+@doc """
+reload_daemon: Bring the nix daemon onto the live file when it is behind:
+read its age and workers with `ps`, then restart it with the reload command
+only when it is idle. The record says what was done and why.
+
+    reload_daemon("/nonexistent", default_link, 0)[:action] #=> "off"
+"""
+def reload_daemon(live_path, link, now)
+  if link[:reload].nil?
+    {action: "off"}
+  else
+    cap = exec_capture(link[:ps], "-axo", "pid=,ppid=,etime=,comm=") rescue nil
+    d = if cap.nil?
+      nil
+    else
+      daemon_of(stdout_of(cap), link[:daemon])
+    end
+    mtime = file_mtime_ms(live_path) rescue nil
+    if d.nil?
+      {action: "unseen", detail: "no #{link[:daemon]} in #{link[:ps]}"}
+    elsif mtime.nil?
+      {action: "current", detail: "no live file"}
+    else
+      a = reload_action(mtime, now - d[:age_ms], d[:workers])
+      if a == :reload
+        r = exec_within(30000, *link[:reload]) rescue nil
+        why = if r.nil?
+          "could not start #{first(link[:reload])}"
+        else
+          "exit #{to_s(status_of(r))}"
+        end
+        {action: "reloaded", detail: why}
+      elsif a == :pending
+        {
+          action: "pending",
+          detail: "#{to_s(d[:workers])} client(s) connected; retried next run"
+        }
+      else
+        {action: "current"}
+      end
+    end
+  end
+end
+
+@doc """
+write_changed: Write `text` to `path` (atomically) only when it differs from
+what is there, so the file's mtime marks the last change; whether it wrote.
+
+    procedure?(write_changed) #=> true
+"""
+def write_changed(path, text)
+  if path_exists(path) and read_or(path, "") == text
+    false
+  else
+    write_atomic(path, text)
+    true
   end
 end
 
@@ -857,11 +1533,22 @@ end
 
 @doc """
 run_substituters: Check every declared substituter once; write the live
-fragment and the state. The state record is what it answers.
+fragment when it changed, bring the nix daemon onto it when `link` names a
+reload command (reload_daemon), and write the state. The state record is
+what it answers.
 
     procedure?(run_substituters) #=> true
 """
-def run_substituters(declared_path, live_path, state_path, timeout_s, curl, ssh)
+def run_substituters(
+  declared_path,
+  live_path,
+  state_path,
+  timeout_s,
+  curl,
+  ssh,
+  link?
+)
+  l = link or default_link
   now = now_ms
   declared = parse_substituters(read_or(declared_path, ""))
   good = filter((s) -> s[:ok], declared)
@@ -871,13 +1558,16 @@ def run_substituters(declared_path, live_path, state_path, timeout_s, curl, ssh)
   )
   checked = map(
     fn(s)
-      kakehashi::tehai::checked(s, probe_substituter(s, timeout_s, curl, ssh))
+      kakehashi::tehai::checked(
+        s,
+        probe_substituter(s, timeout_s, curl, ssh, l)
+      )
     end,
     good
   )
   states = kakehashi::tehai::states(checked, read_previous(state_path), now)
   mkdir_p(path_dirname(live_path))
-  write_atomic(live_path, substituters_text(checked))
+  changed = write_changed(live_path, substituters_text(checked))
   record = {
     checked_ms: now,
     declared: declared_path,
@@ -885,7 +1575,9 @@ def run_substituters(declared_path, live_path, state_path, timeout_s, curl, ssh)
     curl:,
     ssh:,
     machines: states,
-    refused:
+    refused:,
+    changed:,
+    reload: reload_daemon(live_path, l, now)
   }
   mkdir_p(path_dirname(state_path))
   write_atomic(state_path, json_stringify(record))
@@ -959,7 +1651,56 @@ def config_model()
       "/var/run/tehai/substituters.json",
       {doc: "the state record of the last substituter check"}
     ),
-    "curl" => k("curl", {doc: "the curl binary"})
+    "curl" => k("curl", {doc: "the curl binary"}),
+    "route" => k(
+      "route",
+      {
+        doc: "the program that names the interface an address is routed through: BSD route, or iproute2's ip"
+      }
+    ),
+    "tunnel_interfaces" => k(
+      "utun,tailscale,tun,ppp,wg,ipsec,gif,stf,zt",
+      {
+        doc: "interface name prefixes that are tunnels, comma separated; a locality=lan substituter reached through one is out"
+      }
+    ),
+    "max_rtt_ms" => k(
+      5,
+      {
+        min: 0,
+        unit: "milliseconds",
+        doc: "a locality=lan substituter whose TCP round trip is longer is out, unless its line sets its own"
+      }
+    ),
+    "max_fetch_ms" => k(
+      50,
+      {
+        min: 0,
+        unit: "milliseconds",
+        doc: "a locality=lan substituter whose narinfo request takes longer is out, unless its line sets its own"
+      }
+    ),
+    "probe_narinfo" => k(
+      "00000000000000000000000000000000",
+      {
+        doc: "the store hash whose narinfo the throughput probe requests; a hit or a miss both answer"
+      }
+    ),
+    "reload" => k(
+      nil,
+      {
+        type: :text,
+        doc: "the command, split on spaces, that restarts the nix daemon so it reads the live substituters; none is run when unset"
+      }
+    ),
+    "ps" => k(
+      "ps",
+      {doc: "the ps binary the reload reads the daemon's age and clients from"}
+    ),
+    "daemon" => k(
+      "nix-daemon",
+      {doc: "the daemon's program name, as ps shows its basename"}
+    )
   }
 end
 
@@ -1013,7 +1754,8 @@ def main()
       c["substituters_state"],
       c["timeout_s"],
       c["curl"],
-      c["ssh"]
+      c["ssh"],
+      link_of(c)
     )
   end
   r
@@ -1212,7 +1954,17 @@ the priority query nix reads.
     get(cache_target, :host) #=> "cid:5001"
 """
 def cache_target()
-  substituter("http://cid:5001?priority=29")
+  substituter("http://cid:5001?priority=29 locality=any")
+end
+
+@doc """
+lan_target: The substituter the locality tests read: plo's sui origin by its
+LAN name, held to its LAN prefix.
+
+    get(lan_target, :locality) #=> :lan
+"""
+def lan_target()
+  substituter("http://peer.lan:5000?priority=30 locality=lan lan=192.168.1.0/24")
 end
 
 @doc """
@@ -1230,9 +1982,9 @@ test "substituters: the URL is kept as written, the probe drops the query, a bad
     unlines(
       [
         "# peers",
-        "http://cid:5001",
+        "http://cid:5001 locality=any",
         "",
-        "http://cid.bravo.pleme.internal:5001?priority=29",
+        "http://cid.bravo.pleme.internal:5001?priority=29 locality=any",
         "ssh://cid"
       ]
     )
@@ -1282,7 +2034,7 @@ end
 
 test "an ssh-ng substituter is probed as a builder: its user, host, key and remote program from the URL"
   url = "ssh-ng://root@cid?ssh-key=/var/root/.ssh/nix_builder_ed25519&remote-program=/run/current-system/sw/bin/nix-daemon&priority=30"
-  s = substituter(url)
+  s = substituter("#{url} locality=any")
   assert s[:ok] == true
   assert s[:line] == url
   assert s[:host] == "cid"
@@ -1292,13 +2044,13 @@ test "an ssh-ng substituter is probed as a builder: its user, host, key and remo
   assert s[:machine][:protocol] == :worker
   assert remote_command(s[:machine]) ==
     %w[/run/current-system/sw/bin/nix-daemon --stdio]
-  assert substituter("ssh-ng://cid")[:machine][:key].nil? == true
-  assert substituter("http://cid:5001")[:transport] == :http
+  assert substituter("ssh-ng://cid locality=any")[:machine][:key].nil? == true
+  assert substituter("http://cid:5001 locality=any")[:transport] == :http
 end
 
 test "probe_substituter takes an ssh-ng substituter live only on the worker handshake, never through curl"
   dir = probe_dir("ssh-sub")
-  s = substituter("ssh-ng://root@cid?ssh-key=/k&priority=30")
+  s = substituter("ssh-ng://root@cid?ssh-key=/k&priority=30 locality=any")
   seen = path_join(dir, "argv")
   ssh = fake_ssh(
     dir,
@@ -1320,7 +2072,7 @@ end
 test "a substituter run end to end: a dead peer is left out and named in the state"
   dir = probe_dir("subs-run")
   declared = path_join(dir, "substituters")
-  write_file(declared, unlines(%w[http://127.0.0.1:1 broken]))
+  write_file(declared, unlines(["http://127.0.0.1:1 locality=any", "broken"]))
   r = run_substituters(
     declared,
     path_join(dir, "substituters.conf"),
@@ -1448,17 +2200,25 @@ test "the model keeps every environment name and default the daemon read by hand
   assert map((r) -> settei::env_name("tehai", r[:path]), settei::knobs(m)) ==
     %w[
       TEHAI_CURL
+      TEHAI_DAEMON
       TEHAI_DECLARED
       TEHAI_LIVE
+      TEHAI_MAX_FETCH_MS
       TEHAI_MAX_HANDSHAKE_MS
       TEHAI_MAX_LOAD_PER_CORE
+      TEHAI_MAX_RTT_MS
+      TEHAI_PROBE_NARINFO
+      TEHAI_PS
+      TEHAI_RELOAD
       TEHAI_RESUME_LOAD_PER_CORE
+      TEHAI_ROUTE
       TEHAI_SSH
       TEHAI_STATE
       TEHAI_SUBSTITUTERS_DECLARED
       TEHAI_SUBSTITUTERS_LIVE
       TEHAI_SUBSTITUTERS_STATE
       TEHAI_TIMEOUT_S
+      TEHAI_TUNNEL_INTERFACES
     ]
   d = settei::defaults_of(m)
   assert [
@@ -1694,6 +2454,185 @@ test "a run leaves a busy builder out until its load falls below resume", {
     unlines(["ssh-ng://u@cid aarch64-darwin - 1 1 - - -"])
   assert first(r3[:machines])[:detail] == "worker protocol 1.38, load 1.4/core"
   assert first(r3[:machines])[:busy] == false
+  rm_rf(dir)
+end
+
+@doc """
+lan_curl: A stand-in curl that answers `nix-cache-info` and a narinfo miss
+from `ip`, with curl's metered last line: a 0.002 s name lookup, then the
+given connect and total times in seconds; its path.
+
+    procedure?(lan_curl) #=> true
+"""
+def lan_curl(dir, name, ip, connect, total)
+  fake_curl(
+    dir,
+    name,
+    "case \"$*\" in *nix-cache-info*) printf 'StoreDir: /nix/store\\nPriority: 31\\n\\n200 #{ip} 0.002 #{connect} #{total}';; *) printf '\\n404 #{ip} 0.002 #{connect} #{total}';; esac"
+  )
+end
+
+@doc """
+lan_route: A stand-in BSD route that names `iface` for every address; its path.
+
+    procedure?(lan_route) #=> true
+"""
+def lan_route(dir, iface)
+  fake_ssh(
+    dir,
+    "route-#{iface}",
+    "echo '   route to: x'; echo '  interface: #{iface}'"
+  )
+end
+
+@doc """
+lan_run: One substituter run over lan_target's line with a stand-in curl and route, no reload; the record.
+
+    procedure?(lan_run) #=> true
+"""
+def lan_run(dir, curl, route)
+  declared = path_join(dir, "substituters")
+  write_file(declared, unlines([lan_target_line]))
+  run_substituters(
+    declared,
+    path_join(dir, "substituters.conf"),
+    path_join(dir, "substituters.json"),
+    1,
+    curl,
+    "ssh",
+    assoc(default_link, :route, route)
+  )
+end
+
+@doc """
+lan_target_line: The declared line of lan_target.
+
+    starts_with?(lan_target_line, "http://peer.lan") #=> true
+"""
+def lan_target_line()
+  "http://peer.lan:5000?priority=30 locality=lan lan=192.168.1.0/24"
+end
+
+test "locality: a lan substituter reached through a tunnel is out, and the state says why", {
+  kind: :integration,
+  allow: %i[clock filesystem process]
+}
+  dir = probe_dir("lan-tunnel")
+  r = lan_run(
+    dir,
+    lan_curl(dir, "curl", "10.8.0.7", "0.003", "0.006"),
+    lan_route(dir, "utun5")
+  )
+  assert read_file(path_join(dir, "substituters.conf")) == ""
+  assert first(r[:machines])[:up] == false
+  assert first(r[:machines])[:detail] == "tunnel: 10.8.0.7 via utun5"
+  assert contains?(
+    read_file(path_join(dir, "substituters.json")),
+    "tunnel: 10.8.0.7 via utun5"
+  ) == true
+  rm_rf(dir)
+end
+
+test "locality: a lan substituter on the LAN but slow is out", {
+  kind: :integration,
+  allow: %i[clock filesystem process]
+}
+  dir = probe_dir("lan-slow")
+  en0 = lan_route(dir, "en0")
+  r = lan_run(dir, lan_curl(dir, "far", "192.168.1.3", "0.030", "0.034"), en0)
+  assert read_file(path_join(dir, "substituters.conf")) == ""
+  assert first(r[:machines])[:detail] == "slow: rtt 28.0 ms > 5 ms via en0"
+  r2 = lan_run(dir, lan_curl(dir, "thin", "192.168.1.3", "0.005", "0.200"), en0)
+  assert read_file(path_join(dir, "substituters.conf")) == ""
+  assert first(r2[:machines])[:detail] ==
+    "slow: narinfo 198.0 ms > 50 ms via en0"
+  r3 = lan_run(dir, lan_curl(dir, "off", "10.1.2.3", "0.003", "0.006"), en0)
+  assert first(r3[:machines])[:detail] ==
+    "off LAN: 10.1.2.3 via en0 is in none of 192.168.1.0/24"
+  rm_rf(dir)
+end
+
+test "locality: a lan substituter on the LAN and fast is in", {
+  kind: :integration,
+  allow: %i[clock filesystem process]
+}
+  dir = probe_dir("lan-fast")
+  r = lan_run(
+    dir,
+    lan_curl(dir, "curl", "192.168.1.3", "0.005", "0.009"),
+    lan_route(dir, "en0")
+  )
+  assert read_file(path_join(dir, "substituters.conf")) ==
+    unlines(["extra-substituters = http://peer.lan:5000?priority=30"])
+  assert first(r[:machines])[:up] == true
+  assert first(r[:machines])[:detail] ==
+    "lan: via en0, rtt 3.0 ms, narinfo 7.0 ms"
+  assert r[:changed] == true
+  again = lan_run(
+    dir,
+    lan_curl(dir, "curl2", "192.168.1.3", "0.005", "0.009"),
+    lan_route(dir, "en0")
+  )
+  assert again[:changed] == false
+  rm_rf(dir)
+end
+
+test "locality: lan is the default, needs a prefix, and a bad field is refused for its line alone"
+  ss = parse_substituters(
+    unlines(
+      [
+        "http://plo:5000",
+        "http://plo:5000 locality=lan lan=192.168.1.0/24,10.0.0.0/8 max_rtt_ms=3",
+        "http://plo:5000 locality=near",
+        "http://plo:5000 lan=192.168.1.0/40",
+        "http://plo:5000 speed=fast",
+        "ssh-ng://root@cid lan=192.168.60.0/24",
+        "http://rio:5000 locality=any"
+      ]
+    )
+  )
+  assert map((s) -> s[:ok], ss) ==
+    [false, true, false, false, false, false, true]
+  assert ss[0][:why] ==
+    "locality=lan needs lan=<prefix>: no LAN prefix is declared"
+  assert ss[1][:locality] == :lan
+  assert ss[1][:lan] == %w[192.168.1.0/24 10.0.0.0/8]
+  assert ss[1][:max_rtt_ms] == 3
+  assert ss[6][:locality] == :any
+  assert on_lan?("10.9.9.9", ss[1][:lan]) == true
+end
+
+test "reload: the daemon is restarted only when it is behind the live file and serves no client", {
+  kind: :integration,
+  allow: %i[clock filesystem process]
+}
+  dir = probe_dir("reload")
+  live = path_join(dir, "substituters.conf")
+  write_file(live, unlines(["extra-substituters = http://x"]))
+  marker = path_join(dir, "reloaded")
+  reload = fake_ssh(dir, "reload", "touch #{marker}")
+  old = fake_ssh(
+    dir,
+    "ps-old",
+    "echo '39880 1 1-00:00:00 /nix/store/x/bin/nix-daemon'"
+  )
+  busy = fake_ssh(
+    dir,
+    "ps-busy",
+    "echo '39880 1 1-00:00:00 /nix/store/x/bin/nix-daemon'; echo '7055 39880 01:00 /nix/store/x/bin/nix-daemon'"
+  )
+  fresh = fake_ssh(
+    dir,
+    "ps-fresh",
+    "echo '39880 1 00:00 /nix/store/x/bin/nix-daemon'"
+  )
+  link = (ps) -> assoc(assoc(default_link, :ps, ps), :reload, [reload])
+  assert reload_daemon(live, link(busy), now_ms)[:action] == "pending"
+  assert path_exists(marker) == false
+  assert reload_daemon(live, link(old), now_ms)[:action] == "reloaded"
+  assert path_exists(marker) == true
+  assert reload_daemon(live, link(fresh), now_ms + 5000)[:action] == "current"
+  assert reload_daemon(live, default_link, now_ms)[:action] == "off"
   rm_rf(dir)
 end
 
