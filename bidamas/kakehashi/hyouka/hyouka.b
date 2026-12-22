@@ -218,6 +218,35 @@ def current_system()
 end
 
 @doc """
+build_system: the system a build is for, from a setting such as BLUE_LAND_SYSTEM: the system `named` names, else current_system, asked of nix only then. The machine that builds is the judge, so its store and cache hold what it built before; a named system judges elsewhere, as x86_64-linux judges on CI's system through a remote store or builder.
+
+    build_system("x86_64-linux") #=> "x86_64-linux"
+    build_system("aarch64-darwin") #=> "aarch64-darwin"
+"""
+def build_system(named)
+  if named.nil? or named == ""
+    value(current_system)
+  else
+    named
+  end
+end
+
+@doc """
+store_words: the flags that send a build to the store `store` names, such as BLUE_LAND_STORE, so that machine builds and this one only evaluates (`ssh-ng://plo` puts the build on plo's cores); none when it is unset or empty, and the build runs in the local store.
+
+    store_words(nil) #=> []
+    store_words("") #=> []
+    store_words("ssh-ng://plo") #=> ["--store", "ssh-ng://plo", "--eval-store", "auto"]
+"""
+def store_words(store)
+  if store.nil? or store == ""
+    []
+  else
+    ["--store", store, "--eval-store", "auto"]
+  end
+end
+
+@doc """
 eval_args: the arguments of `nix eval` printing `inst` in the format `flag`, then `extra`.
 
     eval_args("--raw", "f#a", ["--impure"]) #=> ["eval", "--raw", "f#a", "--impure"]
