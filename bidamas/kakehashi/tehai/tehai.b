@@ -750,10 +750,10 @@ the line.
     get(substituter("http://cid:5001?priority=29 locality=any"), :base) #=> "http://cid:5001"
     get(substituter("http://cid:5001"), :ok) #=> false
 """
-def substituter(line)
+def substituter(line, default_locality?)
   fs = fields(line)
   base = substituter_url(first(fs))
-  req = requirement(rest(fs))
+  req = requirement(rest(fs), default_locality)
   if base[:ok] == false
     base
   elsif req[:ok] == false
@@ -820,8 +820,8 @@ parse_substituters: declared substituters, one URL per line.
 
     length(parse_substituters(unlines(["# peers", "http://rio:5000"]))) #=> 1
 """
-def parse_substituters(text)
-  entries(text, substituter)
+def parse_substituters(text, default_locality?)
+  entries(text, (l) -> substituter(l, default_locality))
 end
 
 @doc """
@@ -897,12 +897,19 @@ an unknown key or a bad value is a refusal naming it.
     requirement(["locality=any"])[:locality] #=> :any
     requirement(["lan=192.168.1.0/24"])[:lan] #=> ["192.168.1.0/24"]
     requirement([])[:ok] #=> false
+    requirement([], :any)[:locality] #=> :any
     requirement(["locality=near"])[:why] #=> "locality is lan or any, not near"
 """
-def requirement(kvs)
+def requirement(kvs, default_locality?)
   r = requirement_fields(
     kvs,
-    {ok: true, locality: :lan, lan: [], max_rtt_ms: nil, max_fetch_ms: nil}
+    {
+      ok: true,
+      locality: default_locality or :lan,
+      lan: [],
+      max_rtt_ms: nil,
+      max_fetch_ms: nil
+    }
   )
   if r[:ok] and r[:locality] == :lan and is_empty(r[:lan])
     {
@@ -1316,6 +1323,11 @@ daemon read nix.conf again (nil: never).
     link_of(settei::defaults_of(config_model))[:max_rtt_ms] #=> 5
 """
 def link_of(c)
+  default_locality = if c["default_locality"] == "any"
+    :any
+  else
+    :lan
+  end
   reload = if is_empty(c["reload"])
     nil
   else
@@ -1332,6 +1344,7 @@ def link_of(c)
     max_rtt_ms: c["max_rtt_ms"],
     max_fetch_ms: c["max_fetch_ms"],
     narinfo: c["probe_narinfo"],
+    default_locality:,
     reload:
   }
 end
@@ -1550,7 +1563,10 @@ def run_substituters(
 )
   l = link or default_link
   now = now_ms
-  declared = parse_substituters(read_or(declared_path, ""))
+  declared = parse_substituters(
+    read_or(declared_path, ""),
+    l[:default_locality]
+  )
   good = filter((s) -> s[:ok], declared)
   refused = map(
     (s) -> {line: s[:line], why: s[:why]},
@@ -1678,6 +1694,12 @@ def config_model()
         min: 0,
         unit: "milliseconds",
         doc: "a locality=lan substituter whose narinfo request takes longer is out, unless its line sets its own"
+      }
+    ),
+    "default_locality" => k(
+      "lan",
+      {
+        doc: "the locality of a substituter line that declares none: lan, or any (up or down only)"
       }
     ),
     "probe_narinfo" => k(
@@ -2202,6 +2224,7 @@ test "the model keeps every environment name and default the daemon read by hand
       TEHAI_CURL
       TEHAI_DAEMON
       TEHAI_DECLARED
+      TEHAI_DEFAULT_LOCALITY
       TEHAI_LIVE
       TEHAI_MAX_FETCH_MS
       TEHAI_MAX_HANDSHAKE_MS
@@ -2600,6 +2623,18 @@ test "locality: lan is the default, needs a prefix, and a bad field is refused f
   assert ss[1][:max_rtt_ms] == 3
   assert ss[6][:locality] == :any
   assert on_lan?("10.9.9.9", ss[1][:lan]) == true
+end
+
+test "default_locality any keeps a bare line an up/down check, as before locality existed"
+  assert parse_substituters("http://rio:5000", :any)[0][:locality] == :any
+  assert parse_substituters("http://rio:5000")[0][:ok] == false
+  assert get(
+    link_of(
+      assoc(settei::defaults_of(config_model), "default_locality", "any")
+    ),
+    :default_locality
+  ) == :any
+  assert default_link[:default_locality] == :lan
 end
 
 test "reload: the daemon is restarted only when it is behind the live file and serves no client", {
