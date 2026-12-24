@@ -42,6 +42,8 @@ use(
   ]
 )
 
+use("saishikou", [:retrying])
+
 use("settei")
 
 use(
@@ -417,6 +419,18 @@ def config_model()
       "allow_concurrent" => k(
         false,
         {renamed: ["allow_concurrent"], doc: "run beside another kirikae"}
+      ),
+      "remote_tries" => k(
+        4,
+        {min: 1, doc: "ask origin for its rev this many times before refusing"}
+      ),
+      "remote_wait_seconds" => k(
+        5,
+        {
+          min: 0,
+          unit: "seconds",
+          doc: "the pause after origin's first silence, doubled after each one"
+        }
       )
     },
     "wait" => {
@@ -647,14 +661,70 @@ def git_out(dir, args)
 end
 
 @doc """
+patient_answer: what ask answers, asked again after a doubling pause while it answers nil, or nil once the tries are spent; an empty answer is an answer.
+
+    patient_answer({times: 2, wait_ms: 0, on: [:silence]}, () -> "abc") #=> "abc"
+    patient_answer({times: 2, wait_ms: 0, on: [:silence]}, () -> nil) #=> nil
+"""
+def patient_answer(patience, ask)
+  retrying(
+    patience,
+    fn()
+      answer = ask()
+      if answer.nil?
+        raise(:silence, "no answer")
+      end
+      answer
+    end
+  )
+rescue e
+  if e.kind != :silence
+    raise(e)
+  end
+  nil
+end
+
+@doc """
+remote_patience: how long the guard keeps asking origin for its rev, as saishikou's policy, each silence told on stderr.
+
+    remote_patience({remote_tries: 4, remote_wait_seconds: 5})[:wait_ms] #=> 5000
+"""
+def remote_patience(g)
+  {
+    times: g[:remote_tries],
+    on: [:silence],
+    wait_ms: g[:remote_wait_seconds] * 1000,
+    told: fn(_e, n, wait)
+      write_stderr(
+        unlines(
+          [
+            "kirikae: origin did not answer (#{n} of #{g[:remote_tries]}); asking again in #{duration_text(wait)}"
+          ]
+        )
+      )
+    end
+  }
+end
+
+@doc """
 checkout_of: the facts the guard reads of a checkout: its HEAD, its uncommitted changes, and origin's rev of the branch.
 
     checkout_refusal({head: "b548e3a24f88a08d1c673ad27ac494293ac5cac1", dirty: "", remote: "b548e3a24f88a08d1c673ad27ac494293ac5cac1", branch: "main"}) #=> nil
 """
 def checkout_of(dir, branch)
-  remote = git_out(dir, ["ls-remote", "origin", "refs/heads/#{branch}"])
+  head = git_out(dir, %w[rev-parse HEAD])
+  remote = head and
+    patient_answer(
+      remote_patience(
+        {
+          remote_tries: config.guard.remote_tries,
+          remote_wait_seconds: config.guard.remote_wait_seconds
+        }
+      ),
+      () -> git_out(dir, ["ls-remote", "origin", "refs/heads/#{branch}"])
+    )
   {
-    head: git_out(dir, %w[rev-parse HEAD]),
+    head:,
     dirty: git_out(dir, %w[status --porcelain --untracked-files=no]),
     remote: if remote.nil?
       nil
@@ -2525,6 +2595,44 @@ test "only a clean checkout at origin's rev is planned"
   assert checkout_path("github:pleme-io/nix").nil?
 end
 
+test "a silence from origin is asked again before the guard gives up; an empty answer is not"
+  dir = path_join(temp_dir("kirikae-patience"), "kirikae-patience")
+  mkdir_p(dir)
+  tally = path_join(dir, "tally")
+  answers = fn(silences, answer)
+    write_file(tally, "")
+    fn()
+      write_file(tally, unlines(["#{read_file(tally)}x"]))
+      if size(lines(read_file(tally))) > silences
+        answer
+      end
+    end
+  end
+  asked = () -> size(lines(read_file(tally)))
+  patience = {times: 4, wait_ms: 0, on: [:silence]}
+  assert patient_answer(patience, answers(2, "abc")) == "abc"
+  assert asked() == 3
+  assert patient_answer(patience, answers(9, "abc")).nil?
+  assert asked() == 4
+  assert patient_answer(patience, answers(0, "")) == ""
+  assert asked() == 1
+  write_file(tally, "")
+  refused = begin
+    patient_answer(
+      patience,
+      fn()
+        write_file(tally, unlines(["#{read_file(tally)}x"]))
+        raise(:broken, "not a silence")
+      end
+    )
+  rescue e
+    e.kind
+  end
+  assert refused == :broken
+  assert asked() == 1
+  rm_rf(dir)
+end
+
 test "a running evaluation or rebuild of this machine refuses the plan; others do not"
   ps = unlines(
     [
@@ -3075,7 +3183,9 @@ test "config_model renders the same defaults and environment aliases the hand-wr
         "branch" => "main",
         "fast_forward" => true,
         "allow_unpublished" => false,
-        "allow_concurrent" => false
+        "allow_concurrent" => false,
+        "remote_tries" => 4,
+        "remote_wait_seconds" => 5
       },
       "wait" => {"seconds" => 0, "poll_seconds" => 15},
       "backoff" => {"base_seconds" => 0, "cap_seconds" => 21600},
