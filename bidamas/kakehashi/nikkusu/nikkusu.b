@@ -943,3 +943,19 @@ test "render refuses a value with no one Nix reading, and a reference that is no
   assert (nix_apply("lib.mkForce", 1) rescue :refused) == :refused
   assert (nix_key(1) rescue :refused) == :refused
 end
+
+test "a tab, a return and a line break are written as escapes, so a string stays on one line"
+  s = nix_string(join(["a", "\t", "b", "\r", "c", line_break, "d"], ""))
+  assert s == "\"a\\tb\\rc\\nd\""
+  assert read(s)[:errors] == []
+end
+
+test "a node that is no string has no content, and one with no children has none"
+  n = first(nodes_of(read("x")[:root]))
+  assert string_content(n).nil?
+  assert kids({kind: "TOKEN_IDENT"}) == []
+end
+
+test "a computed key is its own source text in the path"
+  assert dotted_of(read("{ ${a} = 1; }")) == ["${a}"]
+end

@@ -145,7 +145,6 @@ def targets(root, depth)
   )
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 size_kib: Kibibytes under dir, from du; 0 when du could not read it.
 
@@ -432,4 +431,16 @@ test "rust: only a target/ beside a Cargo.toml, only when idle, dry run deletes 
   assert path_exists(path_join(crate, "target")) == false
   assert path_exists(path_join(base, "other/target")) == true
   rm_rf(base)
+end
+
+test "the roots named are swept, and with none named the code folder is"
+  assert roots({roots: ["/a"]}) == ["/a"]
+  assert path_basename(first(roots({roots: []}))) == "code"
+end
+
+test "a folder that is not there has no size", {
+  kind: :integration,
+  allow: %i[filesystem process]
+}
+  assert size_kib("/no-such-folder") == 0
 end

@@ -2677,3 +2677,75 @@ test "config settles tehai's model: the defaults when no file and no TEHAI_ vari
   assert size(map_entries(c)) ==
     size(map_entries(settei::defaults_of(config_model)))
 end
+
+@doc """
+timed: a narinfo answer as `metered` gives one: its HTTP code, its round trip and its fetch time in milliseconds.
+
+    timed("200", 3, 7)[:fetch_ms] #=> 7
+"""
+def timed(code, rtt_ms, fetch_ms)
+  {code:, ip: "192.168.1.3", rtt_ms:, fetch_ms:, body: "", err: ""}
+end
+
+test "timing: no curl, a bad code, a slow round trip and a slow narinfo are each named"
+  s = {max_rtt_ms: 5, max_fetch_ms: 20}
+  verdict = (nar) -> timing_verdict(s, timed("200", 9, 9), nar, "en0", {})
+  assert verdict(nil) ==
+    [false, "narinfo did not answer: curl could not be started"]
+  assert verdict(timed("500", 1, 1)) ==
+    [false, "narinfo did not answer: HTTP 500"]
+  assert verdict(assoc(timed("000", 0, 0), :err, "refused")) ==
+    [false, "narinfo did not answer: refused"]
+  assert verdict(timed("200", 8, 9)) == [false, "slow: rtt 8 ms > 5 ms via en0"]
+  assert verdict(timed("404", 3, 30)) ==
+    [false, "slow: narinfo 30 ms > 20 ms via en0"]
+  assert first(verdict(timed("404", 3, 7))) == true
+end
+
+test "a requirement field with no value, no prefix, a negative bound or no meaning is refused"
+  why = (kv) -> requirement_field(kv, {})[:why]
+  assert why("lan=") == "lan= names no prefix"
+  assert why("locality") == "locality is lan or any, not "
+  assert why("max_rtt_ms=-1") ==
+    "max_rtt_ms is a whole number of milliseconds, not -1"
+  assert requirement_field("max_fetch_ms=9", {}) == {max_fetch_ms: 9}
+end
+
+test "a route that was not read, a tunnel and an address off the LAN are each out"
+  link = {tunnels: ["utun"]}
+  s = {lan: ["192.168.1.0/24"]}
+  assert route_verdict(s, "192.168.1.3", nil, link)[1] ==
+    "no route read for 192.168.1.3"
+  assert first(route_verdict(s, "10.0.0.1", "en0", link)) == false
+  assert route_verdict(s, "192.168.1.3", "en0", link).nil?
+end
+
+test "a word that is no number is nil, and a machine with no user is reached by its host"
+  assert number_or_nil("fast").nil?
+  assert number_or_nil("1.5") == 1.5
+  argv = ssh_argv({host: "h", user: nil, key: "/k"}, 2, ["ssh"], ["true"])
+  assert last(argv) == "true"
+  assert contains(argv, "h")
+  assert contains(argv, "/k")
+end
+
+test "a declared reload is split into its words"
+  c = assoc(settei::defaults_of(config_model), "reload", "systemctl restart x")
+  assert link_of(c)[:reload] == %w[systemctl restart x]
+end
+
+test "a daemon with no process in the list is not there"
+  assert daemon_of("", "nix-daemon").nil?
+  assert daemon_of(unlines(["1 0 01:00 sshd"]), "nix-daemon").nil?
+end
+
+test "a state that is absent, or is no JSON, carries nothing forward", {
+  kind: :integration,
+  allow: [:filesystem]
+}
+  dir = probe_dir("previous")
+  assert read_previous(path_join(dir, "none.json")) == []
+  write_file(path_join(dir, "torn.json"), "{\"machines\": [")
+  assert read_previous(path_join(dir, "torn.json")) == []
+  rm_rf(dir)
+end

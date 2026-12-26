@@ -133,7 +133,6 @@ def failure_of(text)
   refusal(failure_class(text), trim(strip_ansi(last_nonempty_line(text))))
 end
 
-# waive B0083: integration debt recorded 2026-11-13: no test of this file declared kind: :integration reaches it yet
 @doc """
 capture: run a command and keep what it printed and its status, nil when it cannot start, so a missing tool is an answer and not a crash.
 
@@ -570,4 +569,23 @@ test "a named system and a named store are taken as they are, and an unset store
   assert build_system("riscv64-linux") == "riscv64-linux"
   assert map(store_words, [nil, ""]) == [[], []]
   assert store_words("ssh-ng://b") == %w[--store ssh-ng://b --eval-store auto]
+end
+
+test "a full disk, a spent memory and a refused credential each have a class"
+  assert failure_class("write: No space left on device") == :disk
+  assert failure_class("terminate called: std::bad_alloc") == :memory
+  assert failure_class("error: Bad credentials") == :credential
+end
+
+test "a path outside the store has no store name, and an answer that is no list has no target"
+  assert store_name("/tmp/x").nil?
+  assert targets("{}") == []
+end
+
+test "a link resolves to its file, and a link in no folder resolves to nothing", {
+  kind: :integration,
+  allow: %i[filesystem process]
+}
+  assert resolve("/no-such-folder/no-such-link").nil?
+  assert resolve("/") == "/"
 end

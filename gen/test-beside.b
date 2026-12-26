@@ -11,7 +11,7 @@ def entries()
 end
 
 def recorded()
-  unlines(["unbranched: kakehashi 197", "untested: kakehashi 25"])
+  unlines(["unbranched: kakehashi 192", "untested: kakehashi 24"])
 end
 
 @doc """
