@@ -565,3 +565,9 @@ test "the current system is a nix system, or a refusal where nix cannot run"
     assert not is_empty(refusal_of(r))
   end
 end
+
+test "a named system and a named store are taken as they are, and an unset store adds no flag"
+  assert build_system("riscv64-linux") == "riscv64-linux"
+  assert map(store_words, [nil, ""]) == [[], []]
+  assert store_words("ssh-ng://b") == %w[--store ssh-ng://b --eval-store auto]
+end
