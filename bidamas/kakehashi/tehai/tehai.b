@@ -1870,7 +1870,7 @@ test "a run end to end, with a machine that cannot answer"
   dir = path_join(temp_dir("tehai-test"), "tehai-test")
   mkdir_p(dir)
   declared = path_join(dir, "machines")
-  # A port nothing listens on, on this host: a fast, certain "down".
+  dead = fake_ssh(dir, "ssh", "echo 'Connection refused' >&2; exit 255")
   write_file(
     declared,
     unlines(["ssh://root@127.0.0.1 x86_64-linux - 1 1 - - -", "broken"])
@@ -1880,12 +1880,13 @@ test "a run end to end, with a machine that cannot answer"
     path_join(dir, "live"),
     path_join(dir, "state.json"),
     1,
-    "ssh",
+    dead,
     0
   )
   assert read_file(path_join(dir, "live")) == ""
   assert size(r[:machines]) == 1
   assert first(r[:machines])[:up] == false
+  assert first(r[:machines])[:detail] == "Connection refused"
   assert size(r[:refused]) == 1
   # The state file is JSON that reads back, and the next run keeps `since`:
   # still down, so the second run's since is the first run's.
@@ -1895,7 +1896,7 @@ test "a run end to end, with a machine that cannot answer"
     path_join(dir, "live"),
     path_join(dir, "state.json"),
     1,
-    "ssh",
+    dead,
     0
   )
   assert first(r2[:machines])[:since_ms] == first(r[:machines])[:since_ms]
