@@ -1419,9 +1419,13 @@ end
 @doc """
 daemon_of: The daemon named `name` in `ps -axo pid=,ppid=,etime=,comm=`
 output: {age_ms:, workers:}, its age and how many of its forked workers (a
-client each) run now; nil when no process has that name.
+client each) run now; nil when no process has that name. A restart leaves the
+workers of the old daemon behind with no daemon parent, and each is older than
+the daemon that replaced theirs, so the daemon is the youngest of those with
+none, and init's child where one is.
 
     daemon_of(unlines(["39880 1 27-08:36:17 /nix/store/x/bin/nix-daemon", "7055 39880 01:17:31 /nix/store/x/bin/nix-daemon", "9 1 00:01 /bin/zsh"]), "nix-daemon")[:workers] #=> 1
+    daemon_of(unlines(["95069 1 25:00 /x/nix-daemon", "62355 1 00:30 /x/nix-daemon"]), "nix-daemon")[:age_ms] #=> 30000
 """
 def daemon_of(text, name)
   procs = filter(
@@ -1439,8 +1443,21 @@ def daemon_of(text, name)
     )
   )
   pids = map((p) -> p[:pid], procs)
-  parent = find_first((p) -> contains(pids, p[:ppid]) == false, procs)
-  if parent.nil? or parent[:age_ms].nil?
+  tops = filter(
+    (p) -> contains(pids, p[:ppid]) == false and p[:age_ms] != nil,
+    procs
+  )
+  held = filter((p) -> p[:ppid] == "1", tops)
+  running = if is_empty(held)
+    tops
+  else
+    held
+  end
+  parent = find_first(
+    (p) -> any?((q) -> q[:age_ms] < p[:age_ms], running) == false,
+    running
+  )
+  if parent.nil?
     nil
   else
     {
@@ -2662,7 +2679,14 @@ test "reload: the daemon is restarted only when it is behind the live file and s
     "ps-fresh",
     "echo '39880 1 00:00 /nix/store/x/bin/nix-daemon'"
   )
+  left = fake_ssh(
+    dir,
+    "ps-left",
+    "echo '95069 1 1-00:00:00 /nix/store/x/bin/nix-daemon'; echo '62355 1 00:00 /nix/store/x/bin/nix-daemon'; echo '7 900 00:00 /nix/store/x/bin/nix-daemon'"
+  )
   link = (ps) -> assoc(assoc(default_link, :ps, ps), :reload, [reload])
+  assert reload_daemon(live, link(left), now_ms + 5000)[:action] == "current"
+  assert path_exists(marker) == false
   assert reload_daemon(live, link(busy), now_ms)[:action] == "pending"
   assert path_exists(marker) == false
   assert reload_daemon(live, link(old), now_ms)[:action] == "reloaded"
