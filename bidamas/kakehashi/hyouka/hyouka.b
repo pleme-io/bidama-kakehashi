@@ -241,17 +241,35 @@ def build_system(named)
 end
 
 @doc """
-store_words: the flags that send a build to the store `store` names, such as BLUE_LAND_STORE, so that machine builds and this one only evaluates (`ssh-ng://plo` puts the build on plo's cores); none when it is unset or empty, and the build runs in the local store.
+through_daemon: the address of a store over ssh, asking the daemon of that machine to build. Without it a root session builds in its own process, outside every limit that machine gives its builds. An address that names its `remote-store`, and a store not reached by `ssh-ng`, stay as they are.
+
+    through_daemon("ssh-ng://root@builder") #=> "ssh-ng://root@builder?remote-store=daemon"
+    through_daemon("ssh-ng://builder?ssh-key=/k") #=> "ssh-ng://builder?ssh-key=/k&remote-store=daemon"
+    through_daemon("ssh-ng://builder?remote-store=auto") #=> "ssh-ng://builder?remote-store=auto"
+    through_daemon("/mnt/store") #=> "/mnt/store"
+"""
+def through_daemon(store)
+  if not starts_with?(store, "ssh-ng://") or includes(store, "remote-store=")
+    store
+  elsif includes(store, "?")
+    "#{store}&remote-store=daemon"
+  else
+    "#{store}?remote-store=daemon"
+  end
+end
+
+@doc """
+store_words: the flags that send a build to the store `store` names, such as BLUE_LAND_STORE, so that machine's daemon builds and this one only evaluates (`ssh-ng://plo` puts the build on plo's cores); none when it is unset or empty, and the build runs in the local store.
 
     store_words(nil) #=> []
     store_words("") #=> []
-    store_words("ssh-ng://plo") #=> ["--store", "ssh-ng://plo", "--eval-store", "auto"]
+    store_words("ssh-ng://plo") #=> ["--store", "ssh-ng://plo?remote-store=daemon", "--eval-store", "auto"]
 """
 def store_words(store)
   if store.nil? or store == ""
     []
   else
-    ["--store", store, "--eval-store", "auto"]
+    ["--store", through_daemon(store), "--eval-store", "auto"]
   end
 end
 
@@ -565,10 +583,16 @@ test "the current system is a nix system, or a refusal where nix cannot run"
   end
 end
 
-test "a named system and a named store are taken as they are, and an unset store adds no flag"
+test "a named system is taken as it is, and an unset store adds no flag"
   assert build_system("riscv64-linux") == "riscv64-linux"
   assert map(store_words, [nil, ""]) == [[], []]
-  assert store_words("ssh-ng://b") == %w[--store ssh-ng://b --eval-store auto]
+end
+
+test "a store reached over ssh is asked through its daemon, so its limits hold the build"
+  assert store_words("ssh-ng://b") ==
+    %w[--store ssh-ng://b?remote-store=daemon --eval-store auto]
+  once = through_daemon("ssh-ng://b")
+  assert through_daemon(once) == once
 end
 
 test "a full disk, a spent memory and a refused credential each have a class"
