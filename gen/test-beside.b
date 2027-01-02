@@ -1,5 +1,8 @@
 use("tesuto", [:level])
 
+@doc """
+entries: The levels this repository's files are held to.
+"""
 def entries()
   [
     level(
@@ -10,6 +13,9 @@ def entries()
   ]
 end
 
+@doc """
+recorded: The ledger of debt as it stands.
+"""
 def recorded()
   unlines(["unbranched: kakehashi 192", "untested: kakehashi 24"])
 end
@@ -23,6 +29,9 @@ def policy()
   {entries:, recorded:}
 end
 
+@doc """
+main: Prints the policy, or checks that the ledger did not grow against a revision.
+"""
 def main()
   if argv == ["policy"]
     write_stdout(json_stringify(policy))
